@@ -37,11 +37,14 @@ public class AnalysisService extends Service {
     private WindowManager windowManager;
     private int screenWidth, screenHeight, screenDensity;
 
-    private String lastFen = "";
     private String lastResult = "";
-    private String[][] lastBoardArray = null;
-    private String nextTurn = "w";
-    private String mySide = null; // 初始为空，由第一帧自动识别
+    private String[][] confirmedBoard = null; // 已确认的稳定盘面（屏幕坐标系）
+    private String confirmedTurn = null;      // 已确认盘面下轮到谁："w" 红方 / "b" 黑方
+    private String[][] pendingBoard = null;   // 待连续两帧确认的候选盘面
+    private String mySide = null;             // 已锁定的我方颜色（屏幕底部一方）
+    private int orientationFlipVotes = 0;     // 连续指向相反方向的合法帧计数
+    private String lastPublishedFen = "";     // 最近一次触发状态更新的 FEN，用于去重与失败重试
+    private boolean lastParseValid = false;   // 上一次识别是否有效，避免无效画面下重复跑 YOLO
     private EngineHelper engineHelper;
     private boolean isRunning = false;
     private volatile boolean isAnalyzing = false;
@@ -50,6 +53,9 @@ public class AnalysisService extends Service {
     private boolean hasLastCroppedHash = false;
     private static final int PHASH_SIZE = 32; // 感知哈希采样网格 32x32 = 1024 bit
     private static final int PHASH_THRESHOLD = 2; // 汉明距离阈值，小于等于此值认为相同
+    private static final long CAPTURE_INTERVAL_MS = 3000; // 稳定状态下的截屏间隔
+    private static final long CONFIRM_RETRY_MS = 300; // 待确认/方向复核时的快速重拍间隔
+    private static final long ANALYZE_RETRY_MS = 1000; // 分析启动失败后的重试间隔
     private int calcDepth = 14;
 
     private volatile boolean stopTriggeredForCurrentAnalysis = false;
@@ -177,7 +183,13 @@ public class AnalysisService extends Service {
                 captureAndAnalyze();
             }
 
-            handler.postDelayed(this, 3000); // 每 3 秒截屏一次，兼顾速度与发热/功耗
+            long delay = CAPTURE_INTERVAL_MS;
+            if (lastParseValid && (pendingBoard != null || orientationFlipVotes > 0)) {
+                delay = CONFIRM_RETRY_MS; // 缩短待确认/方向复核的等待，尽快开始分析
+            } else if (confirmedTurn != null && lastPublishedFen.isEmpty()) {
+                delay = ANALYZE_RETRY_MS;
+            }
+            handler.postDelayed(this, delay);
         }
     };
 
@@ -218,86 +230,40 @@ public class AnalysisService extends Service {
                     int dist = hammingDistance(croppedHash, lastCroppedHash);
                     LogUtil.d(TAG, "感知哈希差异: " + dist);
                     if (dist <= PHASH_THRESHOLD) {
-                        LogUtil.d(TAG, "裁剪图片与上一次相同，跳过分析");
-                        lastCroppedHash = croppedHash;
-                        cropped.recycle();
-                        isAnalyzing = false;
-                        return;
+                        if (lastParseValid && pendingBoard != null && orientationFlipVotes == 0) {
+                            // 连续两帧同画面，直接确认待定盘面，不再重复跑 YOLO
+                            LogUtil.i(TAG, "连续两帧画面一致，确认待定盘面");
+                            lastCroppedHash = croppedHash;
+                            cropped.recycle();
+                            confirmPendingBoard();
+                            return;
+                        }
+                        if (!(lastParseValid && orientationFlipVotes > 0)) {
+                            LogUtil.d(TAG, "裁剪图片与上一次相同，跳过分析");
+                            lastCroppedHash = croppedHash;
+                            cropped.recycle();
+                            isAnalyzing = false;
+                            return;
+                        }
+                        // 方向待复核：继续解析累计连续反向帧数
                     }
                 }
                 lastCroppedHash = croppedHash;
                 hasLastCroppedHash = true;
 
                 long parseStart = System.currentTimeMillis();
-                ChessBoardParser.parse(this, cropped, (fen, results) -> {
+                ChessBoardParser.parse(this, cropped, (grid, orientation) -> {
                     long parseTime = System.currentTimeMillis() - parseStart;
-                    if (fen != null && !fen.equals(lastFen)) {
-                        LogUtil.d(TAG, getString(R.string.log_fen_recognized, fen, captureTime, detectTime, parseTime));
-                        lastFen = fen;
-
-
-                        // 2. 自动识别我方颜色（默认底部为我方）
-//                        if (mySide == null) {
-                        mySide = fen.split(" ")[1];
-                        LogUtil.i(TAG, getString(R.string.auto_identify_side) + (mySide.equals("w") ? getString(R.string.side_red) : getString(R.string.side_black)) + getString(R.string.screen_bottom));
-//                        }
-                        // 1. 解析当前棋盘数组 (Utils.fenToBoard 会根据 FEN 里的 w/b 自动处理旋转)
-                        String[][] currentBoard = Utils.fenToBoard(fen);
-
-                        // 3. 比较上一次局面，自动推导待行方
-                        if (lastBoardArray != null) {
-                            Utils.BoardCompareResult cmp = Utils.compareBoard(lastBoardArray, currentBoard);
-                            // 如果只有 1-2 个格子变化（起终点），说明走了一步
-                            LogUtil.i(TAG, getString(R.string.log_board_change, cmp.diffCount));
-
-                            if (cmp.diffCount > 0 && cmp.diffCount <= 2 && cmp.chess != null) {
-                                if (cmp.chess.startsWith("r_")) {
-                                    nextTurn = "b"; // 红方刚刚移动，下一手该黑方
-                                } else if (cmp.chess.startsWith("b_")) {
-                                    nextTurn = "w"; // 黑方刚刚移动，下一手该红方
-                                } else {
-                                    nextTurn = mySide;
-                                }
-                            } else if (cmp.diffCount > 2) {
-                                // 变化较大（超过2格），可能是新开局或摆子，使用识别到的默认方位
-                                nextTurn = fen.split(" ")[1];
-                            }
-                        } else {
-                            // 第一次识别，使用默认
-                            nextTurn = fen.split(" ")[1];
-                        }
-                        lastBoardArray = currentBoard;
-
-                        // 3. 构造最终发送给引擎的 FEN
-                        String finalFen = fen.split(" ")[0] + " " + nextTurn + " - - 0 1";
-
-
-                        // 只有轮到我方走棋时才分析
-                        if (nextTurn.equals(mySide)) {
-                            LogUtil.i(TAG, String.format(getString(R.string.board_change_my_turn), (nextTurn.equals("w") ? getString(R.string.side_red) : getString(R.string.side_black))));
-
-                            FloatWindowManager.getInstance(this).updateMove(getString(R.string.analyzing));
-                            // 功耗优化：限制线程数为 1 (在 EngineHelper 中设置)；depth 与 movetime 双重限制，谁先到谁生效
-                            stopTriggeredForCurrentAnalysis = false;
-                            boolean started = engineHelper.startAnalyze(finalFen, ENGINE_STEP_TIME_SEC, calcDepth);
-                            LogUtil.i(TAG, "started="+started);
-                            if (!started) {
-                                // 非法局面，清空 lastFen，以便下次重新识别同一局面
-                                lastFen = "";
-                                isAnalyzing = false;
-                                lastCroppedHash = null;
-                                hasLastCroppedHash = false;
-                            }
-                        } else {
-                            LogUtil.i(TAG, String.format(getString(R.string.board_change_oppo_turn), (nextTurn.equals("w") ? getString(R.string.side_red) : getString(R.string.side_black))));
-                            FloatWindowManager.getInstance(this).updateMove(getString(R.string.waiting));
-                            isAnalyzing = false; // 对方走棋，不分析，直接释放状态
-                        }
-                    } else {
-                        // 局面没变，直接释放状态
-                        LogUtil.w(TAG, String.format("未能识别有效局面 (识别耗时: %dms)", parseTime) + fen);
+                    if (grid == null || orientation == null) {
+                        lastParseValid = false;
+                        LogUtil.w(TAG, String.format("未能识别有效局面 (识别耗时: %dms)，忽略该帧", parseTime));
                         isAnalyzing = false;
+                        return;
                     }
+                    lastParseValid = true;
+                    LogUtil.d(TAG, getString(R.string.log_fen_recognized,
+                            Utils.boardToFen(grid, orientation, orientation), captureTime, detectTime, parseTime));
+                    onBoardRecognized(grid, orientation);
                 });
             }
 
@@ -308,6 +274,154 @@ public class AnalysisService extends Service {
             image.close();
             if (bitmap != null) bitmap.recycle();
         }
+    }
+
+    private void onBoardRecognized(String[][] grid, String orientation) {
+        // 1. 方向锁定：首次锁定；单帧反向视为误识别忽略；连续两帧反向才重新锁定并整体重同步
+        if (mySide == null) {
+            mySide = orientation;
+            orientationFlipVotes = 0;
+            LogUtil.i(TAG, getString(R.string.auto_identify_side) + sideName(mySide) + getString(R.string.screen_bottom));
+        } else if (!mySide.equals(orientation)) {
+            orientationFlipVotes++;
+            if (orientationFlipVotes < 2) {
+                LogUtil.w(TAG, "识别方向与已锁定方向不一致，疑似误识别，忽略该帧");
+                isAnalyzing = false;
+                return;
+            }
+            mySide = orientation;
+            orientationFlipVotes = 0;
+            confirmedBoard = null;
+            confirmedTurn = null;
+            pendingBoard = null;
+            lastPublishedFen = "";
+            LogUtil.i(TAG, getString(R.string.auto_identify_side) + sideName(mySide) + getString(R.string.screen_bottom));
+        } else {
+            orientationFlipVotes = 0;
+        }
+
+        // 2. 首次识别 / 方向切换后：需要连续两帧一致的合法盘面才确认
+        if (confirmedBoard == null) {
+            if (pendingBoard != null && boardsEqual(pendingBoard, grid)) {
+                resync(grid, "首次识别");
+            } else {
+                pendingBoard = grid;
+                LogUtil.i(TAG, "等待连续两帧一致的盘面以确认初始局面");
+                isAnalyzing = false;
+            }
+            return;
+        }
+
+        // 3. 与已确认盘面一致：无变化
+        if (boardsEqual(confirmedBoard, grid)) {
+            pendingBoard = null;
+            if (lastPublishedFen.isEmpty() && confirmedTurn != null) {
+                // 上次分析未能启动，重试
+                applyState(confirmedBoard, confirmedTurn);
+            } else {
+                isAnalyzing = false;
+            }
+            return;
+        }
+
+        // 4. 仅接受与已确认盘面之间唯一的合法单步走棋，并据此推算行棋方（可自动纠错）
+        Utils.LegalMove move = Utils.findSingleLegalMove(confirmedBoard, grid, "w".equals(mySide));
+        if (move != null) {
+            String newTurn = "w".equals(move.moverSide) ? "b" : "w";
+            LogUtil.i(TAG, String.format("确认合法走棋: (%d,%d)->(%d,%d) %s走子，下一手轮到%s",
+                    move.from.x, move.from.y, move.to.x, move.to.y,
+                    sideName(move.moverSide), sideName(newTurn)));
+            confirmedBoard = grid;
+            pendingBoard = null;
+            applyState(grid, newTurn);
+            return;
+        }
+
+        // 5. 非单步变化（识别错误 / 多步变化 / 新开局）：记录候选，连续两帧一致才重同步
+        if (pendingBoard != null && boardsEqual(pendingBoard, grid)) {
+            resync(grid, "连续两帧一致的非单步变化");
+        } else {
+            pendingBoard = grid;
+            LogUtil.i(TAG, "盘面变化不是唯一合法单步走棋，等待下一帧确认");
+            isAnalyzing = false;
+        }
+    }
+
+    private void confirmPendingBoard() {
+        if (pendingBoard == null) {
+            isAnalyzing = false;
+            return;
+        }
+        if (confirmedBoard != null && boardsEqual(confirmedBoard, pendingBoard)) {
+            pendingBoard = null;
+            isAnalyzing = false;
+            return;
+        }
+        if (confirmedBoard == null) {
+            resync(pendingBoard, "首次识别");
+        } else {
+            resync(pendingBoard, "连续两帧一致的非单步变化");
+        }
+    }
+
+    private void resync(String[][] grid, String reason) {
+        confirmedBoard = grid;
+        pendingBoard = null;
+        String turn;
+        if (Utils.isInitialBoard(grid, "w".equals(mySide))) {
+            turn = "w";
+            LogUtil.i(TAG, "重同步(" + reason + ")：标准初始局面，轮到红方");
+        } else {
+            turn = mySide;
+            LogUtil.i(TAG, "重同步(" + reason + ")：无法确定行棋方，默认我方(" + sideName(mySide) + ")先走，等待下一次走棋推算");
+        }
+        applyState(grid, turn);
+    }
+
+    private void applyState(String[][] board, String turn) {
+        String finalFen = Utils.boardToFen(board, mySide, turn) + " - - 0 1";
+        confirmedTurn = turn;
+        if (finalFen.equals(lastPublishedFen)) {
+            isAnalyzing = false;
+            return;
+        }
+        lastPublishedFen = finalFen;
+        LogUtil.i(TAG, "局面与行棋方确认: " + finalFen);
+
+        if (turn.equals(mySide)) {
+            LogUtil.i(TAG, String.format(getString(R.string.board_change_my_turn), sideName(turn)));
+            FloatWindowManager.getInstance(this).updateMove(getString(R.string.analyzing));
+            stopTriggeredForCurrentAnalysis = false;
+            boolean started = engineHelper.startAnalyze(finalFen, ENGINE_STEP_TIME_SEC, calcDepth);
+            LogUtil.i(TAG, "started=" + started);
+            if (!started) {
+                // 保留已确认盘面与行棋方，下一帧重试分析
+                lastPublishedFen = "";
+                isAnalyzing = false;
+                lastCroppedHash = null;
+                hasLastCroppedHash = false;
+            }
+        } else {
+            LogUtil.i(TAG, String.format(getString(R.string.board_change_oppo_turn), sideName(turn)));
+            FloatWindowManager.getInstance(this).updateMove(getString(R.string.waiting));
+            isAnalyzing = false;
+        }
+    }
+
+    private static boolean boardsEqual(String[][] a, String[][] b) {
+        if (a == null || b == null) return false;
+        for (int x = 0; x < 9; x++) {
+            for (int y = 0; y < 10; y++) {
+                String va = a[x][y];
+                String vb = b[x][y];
+                if (va == null ? vb != null : !va.equals(vb)) return false;
+            }
+        }
+        return true;
+    }
+
+    private String sideName(String side) {
+        return "w".equals(side) ? getString(R.string.side_red) : getString(R.string.side_black);
     }
 
     /**

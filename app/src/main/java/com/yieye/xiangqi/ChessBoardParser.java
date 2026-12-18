@@ -13,8 +13,17 @@ import java.util.List;
 public class ChessBoardParser {
     private static final String TAG = "ChessBoardParser";
 
-    public interface FenCallback {
-        void onResult(String fen, List<YoloResult> results);
+    public interface BoardCallback {
+        /**
+         * @param grid 屏幕坐标系的 9x10 棋盘（grid[x][y]，空格为 null）
+         * @param orientation "w" 红方在下，"b" 黑方在下；识别无效时为 null
+         */
+        void onResult(String[][] grid, String orientation);
+    }
+
+    private static class RecognitionResult {
+        String[][] grid;
+        String orientation;
     }
 
     // true = 使用 YOLOv11 (yolov11.onnx)；false = 使用 YOLOv5 (middle.onnx)
@@ -139,7 +148,7 @@ public class ChessBoardParser {
         cachedCropRect = null;
     }
 
-    public static void parse(Context context, Bitmap bitmap, FenCallback callback) {
+    public static void parse(Context context, Bitmap bitmap, BoardCallback callback) {
             try {
                 if (bitmap == null) {
                     callback.onResult(null, null);
@@ -151,8 +160,12 @@ public class ChessBoardParser {
                     callback.onResult(null, null);
                     return;
                 }
-                String fen = resultsToFen(results);
-                callback.onResult(fen, results);
+                RecognitionResult result = resultsToBoard(results);
+                if (result == null) {
+                    callback.onResult(null, null);
+                    return;
+                }
+                callback.onResult(result.grid, result.orientation);
             } catch (Exception e) {
 //                LogUtil.e(TAG, "Parsing error", e);
                 callback.onResult(null, null);
@@ -164,7 +177,7 @@ public class ChessBoardParser {
             }
     }
 
-    private static String resultsToFen(List<YoloResult> results) {
+    private static RecognitionResult resultsToBoard(List<YoloResult> results) {
         RectF boardRect = new RectF(-1, -1, -1, -1);
         
         // 1. 提取 Board 标签
@@ -197,7 +210,8 @@ public class ChessBoardParser {
         }
 
         if (validPieces.isEmpty()) {
-            return "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
+            // 没有识别到任何棋子，不能假定为标准开局，直接视为无效帧
+            return null;
         }
 
         // 如果识别到了board标签，则使用标签；否则使用棋子包络矩形
@@ -228,7 +242,6 @@ public class ChessBoardParser {
         float gridHeight = boardRect.height() / 9.0f;
 
         String[][] grid = new String[9][10];
-        boolean redSide = true; // 默认红方在下
 
         for (YoloResult res : validPieces) {
             float cx = res.rect.centerX();
@@ -242,21 +255,52 @@ public class ChessBoardParser {
 
             if (xPos >= 0 && xPos <= 8 && yPos >= 0 && yPos <= 9) {
                 grid[xPos][yPos] = res.labelName;
-                
-                // 自动识别红黑方 (C# 逻辑: 如果帅在上方 y < 5，则 RedSide 为 false)
-                if (res.labelName.equals("r_jiang")) {
-                    if (yPos < 5) {
-                        redSide = false;
-                    } else {
-                        redSide = true;
-                    }
-                }
             }
         }
 
-//        LogUtil.d(TAG, "自动识别方向: " + (redSide ? "红方在下" : "黑方在下"));
-        
-        // 4. 转换为 FEN (Utils.boardToFen 需要处理 redSide 镜像逻辑)
-        return Utils.boardToFen(grid, redSide ? "w" : "b", redSide ? "w" : "b");
+        // 4. 用双王位置判断方向：红帅在下方(y>=5)且黑将在上方(y<=4) 为红方在下，反之为黑方在下
+        int redJiangCount = 0, blackJiangCount = 0;
+        int redJiangY = -1, blackJiangY = -1;
+        for (int x = 0; x < 9; x++) {
+            for (int y = 0; y < 10; y++) {
+                if ("r_jiang".equals(grid[x][y])) {
+                    redJiangCount++;
+                    redJiangY = y;
+                } else if ("b_jiang".equals(grid[x][y])) {
+                    blackJiangCount++;
+                    blackJiangY = y;
+                }
+            }
+        }
+        if (redJiangCount > 1 || blackJiangCount > 1) {
+            return null;
+        }
+        String orientation;
+        if (redJiangY != -1 && blackJiangY != -1) {
+            if (redJiangY >= 5 && blackJiangY <= 4) {
+                orientation = "w";
+            } else if (redJiangY <= 4 && blackJiangY >= 5) {
+                orientation = "b";
+            } else {
+                return null;
+            }
+        } else if (redJiangY != -1) {
+            orientation = redJiangY >= 5 ? "w" : "b";
+        } else if (blackJiangY != -1) {
+            orientation = blackJiangY >= 5 ? "b" : "w";
+        } else {
+            return null;
+        }
+
+        // 5. 整帧合法性校验（双王存在、棋子数量与落点合法），不合法直接丢弃
+        if (!Utils.checkBoardValid(grid, "w".equals(orientation))) {
+            LogUtil.w(TAG, "盘面未通过合法性校验，丢弃该帧");
+            return null;
+        }
+
+        RecognitionResult result = new RecognitionResult();
+        result.grid = grid;
+        result.orientation = orientation;
+        return result;
     }
 }

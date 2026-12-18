@@ -305,6 +305,219 @@ public class Utils {
         return fen.toString() + " " + nextPlayer;
     }
 
+    private static final String INITIAL_BOARD_FEN = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR";
+
+    public static class LegalMove {
+        public Point from;        // x=列(0..8), y=行(0..9)，屏幕坐标系
+        public Point to;
+        public String moverSide;  // "w"=红方, "b"=黑方
+    }
+
+    public static boolean isInitialBoard(String[][] board, boolean redAtBottom) {
+        if (board == null) return false;
+        return (INITIAL_BOARD_FEN + " w").equals(boardToFen(board, redAtBottom ? "w" : "b", "w"));
+    }
+
+    /**
+     * 对比前后两个屏幕坐标系盘面 [x][y]，仅当差异唯一对应一步合法走棋时返回该步，否则返回 null。
+     */
+    public static LegalMove findSingleLegalMove(String[][] prev, String[][] curr, boolean redAtBottom) {
+        if (prev == null || curr == null) return null;
+        List<int[]> diff = new ArrayList<>();
+        for (int y = 0; y < 10; y++) {
+            for (int x = 0; x < 9; x++) {
+                String a = prev[x][y];
+                String b = curr[x][y];
+                if (a == null ? b != null : !a.equals(b)) {
+                    diff.add(new int[]{x, y});
+                    if (diff.size() > 2) return null;
+                }
+            }
+        }
+        if (diff.size() != 2) return null;
+
+        int[] from = null, to = null;
+        for (int[] p : diff) {
+            if (curr[p[0]][p[1]] == null) {
+                if (from != null) return null;
+                from = p;
+            } else {
+                if (to != null) return null;
+                to = p;
+            }
+        }
+        if (from == null || to == null) return null;
+
+        String mover = prev[from[0]][from[1]];
+        if (mover == null || !mover.equals(curr[to[0]][to[1]])) return null;
+        boolean moverRed = mover.startsWith("r_");
+        String captured = prev[to[0]][to[1]];
+        if (captured != null && captured.startsWith("r_") == moverRed) return null;
+
+        char[][] charBoard = toCharBoard(prev, redAtBottom);
+        int r1, c1, r2, c2;
+        if (redAtBottom) {
+            r1 = from[1]; c1 = from[0];
+            r2 = to[1]; c2 = to[0];
+        } else {
+            r1 = 9 - from[1]; c1 = 8 - from[0];
+            r2 = 9 - to[1]; c2 = 8 - to[0];
+        }
+        if (!canGo(charBoard, r1, c1, r2, c2)) return null;
+
+        LegalMove move = new LegalMove();
+        move.from = new Point(from[0], from[1]);
+        move.to = new Point(to[0], to[1]);
+        move.moverSide = moverRed ? "w" : "b";
+        return move;
+    }
+
+    private static char pieceToChar(String name) {
+        if (name == null) return ' ';
+        boolean red = name.startsWith("r_");
+        String type = name.length() > 2 ? name.substring(2) : "";
+        char c;
+        switch (type) {
+            case "che": c = 'r'; break;
+            case "ma": c = 'n'; break;
+            case "xiang": c = 'b'; break;
+            case "shi": c = 'a'; break;
+            case "jiang": c = 'k'; break;
+            case "pao": c = 'c'; break;
+            case "bing": c = 'p'; break;
+            default: return ' ';
+        }
+        return red ? Character.toUpperCase(c) : c;
+    }
+
+    // 屏幕坐标系转为标准棋盘（红方在下，行 0..9 自上而下，列 0..8 自左向右）
+    private static char[][] toCharBoard(String[][] board, boolean redAtBottom) {
+        char[][] chars = new char[10][9];
+        for (int r = 0; r < 10; r++) {
+            for (int c = 0; c < 9; c++) {
+                chars[r][c] = ' ';
+            }
+        }
+        for (int x = 0; x < 9; x++) {
+            for (int y = 0; y < 10; y++) {
+                char c = pieceToChar(board[x][y]);
+                if (c == ' ') continue;
+                if (redAtBottom) {
+                    chars[y][x] = c;
+                } else {
+                    chars[9 - y][8 - x] = c;
+                }
+            }
+        }
+        return chars;
+    }
+
+    private static boolean isRed(char c) {
+        return c >= 'A' && c <= 'Z';
+    }
+
+    /**
+     * 走法合法性判断，规则移植自 Windows 版 XiangqiUtils.canGo。
+     * board 为标准棋盘：首参行 0..9（自上而下）、次参列 0..8（自左向右），红方在下。
+     */
+    public static boolean canGo(char[][] board, int r1, int c1, int r2, int c2) {
+        if (board[r1][c1] == ' ' || (board[r2][c2] != ' ' && isRed(board[r1][c1]) == isRed(board[r2][c2]))) {
+            return false;
+        }
+        switch (board[r1][c1]) {
+            case 'r':
+            case 'R': {
+                if (r1 != r2 && c1 != c2) {
+                    return false;
+                }
+                if (r1 == r2) {
+                    int start = Math.min(c1, c2);
+                    int end = Math.max(c1, c2);
+                    for (int i = start + 1; i < end; i++) {
+                        if (board[r1][i] != ' ') return false;
+                    }
+                    return true;
+                } else {
+                    int start = Math.min(r1, r2);
+                    int end = Math.max(r1, r2);
+                    for (int i = start + 1; i < end; i++) {
+                        if (board[i][c1] != ' ') return false;
+                    }
+                    return true;
+                }
+            }
+            case 'n':
+            case 'N': {
+                int absR = Math.abs(r1 - r2), absC = Math.abs(c1 - c2);
+                if (!(absR == 1 && absC == 2 || absR == 2 && absC == 1)) return false;
+                char leg;
+                if (absR == 2) {
+                    leg = board[r2 > r1 ? r1 + 1 : r1 - 1][c1];
+                } else {
+                    leg = board[r1][c2 > c1 ? c1 + 1 : c1 - 1];
+                }
+                return leg == ' ';
+            }
+            case 'b':
+            case 'B': {
+                boolean red = isRed(board[r1][c1]);
+                if (red && r2 < 5 || !red && r2 > 4) return false;
+                if (Math.abs(r1 - r2) != 2 || Math.abs(c1 - c2) != 2) return false;
+                return board[(r1 + r2) / 2][(c1 + c2) / 2] == ' ';
+            }
+            case 'a':
+            case 'A': {
+                if (c2 < 3 || c2 > 5) return false;
+                boolean red = isRed(board[r1][c1]);
+                if (red && r2 < 7 || !red && r2 > 2) return false;
+                return Math.abs(r1 - r2) == 1 && Math.abs(c1 - c2) == 1;
+            }
+            case 'k':
+            case 'K': {
+                if (c2 < 3 || c2 > 5) return false;
+                boolean red = isRed(board[r1][c1]);
+                if (red && r2 < 7 || !red && r2 > 2) return false;
+                int absR = Math.abs(r1 - r2), absC = Math.abs(c1 - c2);
+                return absR == 1 && absC == 0 || absR == 0 && absC == 1;
+            }
+            case 'c':
+            case 'C': {
+                if (r1 != r2 && c1 != c2) return false;
+                int count = 0;
+                if (r1 == r2) {
+                    int start = Math.min(c1, c2);
+                    int end = Math.max(c1, c2);
+                    for (int i = start + 1; i < end; i++) {
+                        if (board[r1][i] != ' ') count++;
+                    }
+                } else {
+                    int start = Math.min(r1, r2);
+                    int end = Math.max(r1, r2);
+                    for (int i = start + 1; i < end; i++) {
+                        if (board[i][c1] != ' ') count++;
+                    }
+                }
+                return count == 1 && board[r2][c2] != ' ' || count == 0 && board[r2][c2] == ' ';
+            }
+            case 'p': {
+                if (r1 < 5) {
+                    return c1 == c2 && (r2 - r1) == 1;
+                } else {
+                    return c1 == c2 && (r2 - r1) == 1 || r1 == r2 && Math.abs(c1 - c2) == 1;
+                }
+            }
+            case 'P': {
+                if (r1 >= 5) {
+                    return c1 == c2 && (r2 - r1) == -1;
+                } else {
+                    return c1 == c2 && (r2 - r1) == -1 || r1 == r2 && Math.abs(c1 - c2) == 1;
+                }
+            }
+            default:
+                return false;
+        }
+    }
+
     public static String mirrorFenLeftRight(String fen) {
         String[] args = fen.split(" ");
         String board = args[0];
@@ -411,7 +624,8 @@ public class Utils {
         }
         for (Map.Entry<String, Integer> c : counts.entrySet()) {
             String type = c.getKey().split("_")[1];
-            if (c.getValue() > maxCounts.get(type)) {
+            Integer max = maxCounts.get(type);
+            if (max == null || c.getValue() > max) {
                 return false;
             }
         }
